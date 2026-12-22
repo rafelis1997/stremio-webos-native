@@ -1,0 +1,597 @@
+diff --git a/library/include/borealis/core/application.hpp b/library/include/borealis/core/application.hpp
+index cfff62b..c744860 100644
+--- a/library/include/borealis/core/application.hpp
++++ b/library/include/borealis/core/application.hpp
+@@ -341,6 +341,21 @@ class Application
+         return drawCoursor;
+     }
+ 
++    inline static bool isPointerHoverFocusing()
++    {
++        return pointerHoverFocusing;
++    }
++
++    inline static Point getPointerPosition()
++    {
++        return currentMouseState.position;
++    }
++
++    inline static bool isPointerActive()
++    {
++        return pointerActive;
++    }
++
+     inline static bool isHintsLiteMode()
+     {
+         return hintsLiteMode;
+@@ -364,6 +379,8 @@ class Application
+     inline static bool debuggingViewEnabled = false;
+     inline static bool swapInputKeys        = false;
+     inline static bool drawCoursor          = false;
++    inline static bool pointerHoverFocusing = false;
++    inline static bool pointerActive        = false;
+ 
+     inline static Platform* platform = nullptr;
+ 
+diff --git a/library/include/borealis/extern/nanovg/nanovg_gl.h b/library/include/borealis/extern/nanovg/nanovg_gl.h
+index f082079..ae5a83a 100644
+--- a/library/include/borealis/extern/nanovg/nanovg_gl.h
++++ b/library/include/borealis/extern/nanovg/nanovg_gl.h
+@@ -641,7 +641,9 @@ static int glnvg__renderCreate(void* uptr)
+ 		"	float scissor = scissorMask(fpos);\n"
+ 		"#ifdef EDGE_AA\n"
+ 		"	float strokeAlpha = strokeMask();\n"
++#ifndef __WEBOS__
+ 		"	if (strokeAlpha < strokeThr) discard;\n"
++#endif
+ 		"#else\n"
+ 		"	float strokeAlpha = 1.0;\n"
+ 		"#endif\n"
+@@ -663,7 +665,7 @@ static int glnvg__renderCreate(void* uptr)
+ 		"#endif\n"
+ 		"		if (texType == 1) color = vec4(color.xyz*color.w,color.w);"
+ 		"		if (texType == 2) color = vec4(color.x);"
+-#ifndef __PSV__
++#if !defined(__PSV__) && !defined(__WEBOS__)
+ 		"		if (texType == 3 && color.a == 1.0) discard;"
+ #endif
+ 		"		// Apply color tint and alpha.\n"
+diff --git a/library/lib/core/application.cpp b/library/lib/core/application.cpp
+index 1283138..a52e3a5 100644
+--- a/library/lib/core/application.cpp
++++ b/library/lib/core/application.cpp
+@@ -225,11 +225,18 @@ bool Application::internalMainLoop()
+ 
+     if (Application::limitedFrameTime > 0)
+     {
+-        Time deltaTime = getCPUTimeUsec() - frameStartTime;
+-        Time interval  = Application::limitedFrameTime - deltaTime;
+-        if (interval > 0)
++        // Drift-free absolute deadline frame pacer (absorbs Linux ARMv7 timer slack -> exact 60.0 FPS!)
++        static Time nextDeadline = 0;
++        Time now = getCPUTimeUsec();
++        if (nextDeadline == 0 || now > nextDeadline + Application::limitedFrameTime * 2)
++            nextDeadline = frameStartTime + Application::limitedFrameTime;
++        else
++            nextDeadline += Application::limitedFrameTime;
++
++        Time remaining = nextDeadline - now;
++        if (remaining > 500)
+         {
+-            std::this_thread::sleep_for(std::chrono::microseconds(interval));
++            std::this_thread::sleep_for(std::chrono::microseconds(remaining - 350));
+         }
+     }
+ 
+@@ -347,6 +354,139 @@ void Application::processInput()
+ 
+     MouseState mouseState = InputManager::computeMouseState(rawMouse, currentMouseState);
+ 
++#ifdef __WEBOS__
++    // Native LG Magic Remote Pointer support:
++    // - LG Wayland already draws the native TV pointer -> never draw Borealis's fake software cursor
++    // - Keep InputType::GAMEPAD so focus borders stay visible and D-pad keys are never swallowed
++    // - Hovering over any focusable leaf widget moves focus cleanly without jerking scroll containers
++    // - Clicking (mouse down+up with <24px travel) activates BUTTON_A on the clicked widget
++    // - Wheel & drag gestures pass through to Borealis ScrollingFrame / HScrollingFrame / TapGestureRecognizer!
++    Application::setDrawCoursor(false);
++
++    auto findHoverTarget = [](Point pos) -> View* {
++        if (Application::activitiesStack.empty()) return nullptr;
++        View* root = Application::activitiesStack.back()->getContentView();
++        if (!root) return nullptr;
++        View* hit = root->hitTest(pos);
++        // Never steal focus to a card underneath a non-focusable pointer overlay button (e.g. carousel < > arrows!)
++        if (hit && hit->getView("carousel_arrow") == hit) return nullptr;
++        View* v   = hit;
++        while (v && !v->isFocusable())
++            v = v->getParent();
++        if (!v) return nullptr;
++        if (dynamic_cast<ScrollingFrame*>(v) || dynamic_cast<HScrollingFrame*>(v))
++            return nullptr;
++        return v;
++    };
++
++    static Point webosMouseDownPos {};
++    static bool webosMouseDownValid = false;
++
++    if (mouseState.offset.x != 0 || mouseState.offset.y != 0 || mouseState.leftButton != TouchPhase::NONE)
++    {
++        pointerActive = true;
++    }
++
++    if (mouseState.leftButton == TouchPhase::START)
++    {
++        webosMouseDownPos   = mouseState.position;
++        webosMouseDownValid = true;
++        if (View* target = findHoverTarget(mouseState.position))
++        {
++            if (target != Application::currentFocus)
++            {
++                pointerHoverFocusing = true;
++                Application::giveFocus(target);
++                pointerHoverFocusing = false;
++            }
++        }
++    }
++    else if ((mouseState.offset.x != 0 || mouseState.offset.y != 0) &&
++             mouseState.leftButton == TouchPhase::NONE &&
++             mouseState.scroll.x == 0 && mouseState.scroll.y == 0)
++    {
++        if (View* target = findHoverTarget(mouseState.position))
++        {
++            if (target != Application::currentFocus)
++            {
++                pointerHoverFocusing = true;
++                Application::giveFocus(target);
++                pointerHoverFocusing = false;
++            }
++        }
++    }
++
++    if (mouseState.scroll.x == 0 && mouseState.scroll.y == 0 && mouseState.leftButton == TouchPhase::NONE && mouseState.middleButton == TouchPhase::NONE && mouseState.rightButton == TouchPhase::NONE)
++        mouseState.view = nullptr;
++    else if (mouseState.view == nullptr)
++    {
++        if (!Application::activitiesStack.empty())
++            mouseState.view = Application::activitiesStack.back()->getContentView()->hitTest(mouseState.position);
++    }
++    currentMouseState = mouseState;
++
++    bool handledByGesture = false;
++    if (mouseState.view)
++    {
++        Sound sound = mouseState.view->gestureRecognizerRequest(TouchState(), mouseState, mouseState.view);
++        if (sound != SOUND_NONE)
++        {
++            Application::getAudioPlayer()->play(sound, 1.0f);
++            handledByGesture = true;
++        }
++    }
++
++    if (mouseState.leftButton == TouchPhase::END && webosMouseDownValid)
++    {
++        webosMouseDownValid = false;
++        float dx   = mouseState.position.x - webosMouseDownPos.x;
++        float dy   = mouseState.position.y - webosMouseDownPos.y;
++        float dist = std::sqrt(dx * dx + dy * dy);
++        if (dist < 24.0f && !handledByGesture && !Application::activitiesStack.empty())
++        {
++            View* target = findHoverTarget(mouseState.position);
++            if (target)
++            {
++                if (target != Application::currentFocus)
++                {
++                    pointerHoverFocusing = true;
++                    Application::giveFocus(target);
++                    pointerHoverFocusing = false;
++                }
++                // Check if target already handles direct click via TapGestureRecognizer (e.g. SeekSliderView)
++                bool hasDirectTap = (target->getView("seek_slider") == target);
++                if (!hasDirectTap)
++                {
++                    Application::handleAction(ACTION_GAMEPAD, BUTTON_A, false);
++                }
++            }
++            else
++            {
++                // Clicked empty background: only invoke BUTTON_A if the hit view / ancestor (e.g. PlayerCanvas) owns it!
++                View* root = Application::activitiesStack.back()->getContentView();
++                View* hit  = root ? root->hitTest(mouseState.position) : nullptr;
++                View* walk = hit;
++                while (walk)
++                {
++                    bool consumed = false;
++                    for (auto& action : walk->getActions())
++                    {
++                        if (action->getType() == ACTION_GAMEPAD && action->getButton() == BUTTON_A && action->isAvailable())
++                        {
++                            if (action->getActionListener()(walk))
++                            {
++                                consumed = true;
++                                break;
++                            }
++                        }
++                    }
++                    if (consumed) break;
++                    walk = walk->getParent();
++                }
++            }
++        }
++    }
++#else
+     if (mouseState.offset.x != 0 || mouseState.offset.y != 0 || mouseState.scroll.x != 0 || mouseState.scroll.y != 0 || mouseState.leftButton != TouchPhase::NONE || mouseState.middleButton != TouchPhase::NONE || mouseState.rightButton != TouchPhase::NONE)
+     {
+         Application::setInputType(InputType::TOUCH);
+@@ -378,6 +518,7 @@ void Application::processInput()
+         }
+         Application::getAudioPlayer()->play(sound, pitch);
+     }
++#endif
+ 
+     // Trigger controller events
+     bool repeating                  = false;
+diff --git a/library/lib/core/touch/scroll_gesture.cpp b/library/lib/core/touch/scroll_gesture.cpp
+index 9631538..7577d24 100644
+--- a/library/lib/core/touch/scroll_gesture.cpp
++++ b/library/lib/core/touch/scroll_gesture.cpp
+@@ -35,6 +35,12 @@ GestureState ScrollGestureRecognizer::recognitionLoop(TouchState touch, MouseSta
+     GestureState result;
+     if (mouse.scroll.x != 0 || mouse.scroll.y != 0)
+     {
++        // Strictly respect PanAxis so vertical wheel scrolling NEVER scrolls nested HScrollingFrames!
++        if ((this->getAxis() == PanAxis::HORIZONTAL && mouse.scroll.x == 0) ||
++            (this->getAxis() == PanAxis::VERTICAL && mouse.scroll.y == 0))
++        {
++            return GestureState::FAILED;
++        }
+         result = GestureState::STAY;
+         PanGestureStatus status {
+             .state         = GestureState::STAY,
+diff --git a/library/lib/platforms/sdl/sdl_ime.cpp b/library/lib/platforms/sdl/sdl_ime.cpp
+index 2fe96bb..0c05902 100644
+--- a/library/lib/platforms/sdl/sdl_ime.cpp
++++ b/library/lib/platforms/sdl/sdl_ime.cpp
+@@ -236,6 +236,7 @@ namespace brls
+             return true;
+         });
+ 
++        SDL_StopTextInput();
+         SDL_StartTextInput();
+         dialog->open();
+     }
+diff --git a/library/lib/platforms/sdl/sdl_input.cpp b/library/lib/platforms/sdl/sdl_input.cpp
+index 3328c17..d2c711d 100644
+--- a/library/lib/platforms/sdl/sdl_input.cpp
++++ b/library/lib/platforms/sdl/sdl_input.cpp
+@@ -330,6 +330,11 @@ static const size_t SDL_AXIS_MAPPING[SDL_GAMEPAD_AXIS_MAX] = {
+ std::vector<std::pair<SDL_JoystickID, SDL_GameController*>> controllers;
+ 
+ static int mouseButtons[3] = { 0 };
++#ifdef __WEBOS__
++static int webosMouseX       = 0;
++static int webosMouseY       = 0;
++static bool webosHasMousePos = false;
++#endif
+ 
+ static inline int getMouseButtonState(int buttonIndex)
+ {
+@@ -389,11 +394,21 @@ static int sdlEventWatcher(void* data, SDL_Event* event)
+     {
+         if (event->button.button <= 3)
+             mouseButtons[event->button.button - 1] = SDL_PRESSED;
++#ifdef __WEBOS__
++        webosMouseX      = event->button.x;
++        webosMouseY      = event->button.y;
++        webosHasMousePos = true;
++#endif
+     }
+     else if (event->type == SDL_MOUSEBUTTONUP)
+     {
+         if (event->button.button <= 3)
+             mouseButtons[event->button.button - 1] = SDL_STICKY;
++#ifdef __WEBOS__
++        webosMouseX      = event->button.x;
++        webosMouseY      = event->button.y;
++        webosHasMousePos = true;
++#endif
+     }
+     else if (event->type == SDL_KEYDOWN || event->type == SDL_KEYUP)
+     {
+@@ -408,15 +423,19 @@ SDLInputManager::SDLInputManager(SDL_Window* window)
+ {
+ 
+     int32_t flags = SDL_INIT_JOYSTICK | SDL_INIT_GAMECONTROLLER;
+-#ifndef __WINRT__
++#if !defined(__WINRT__) && !defined(__WEBOS__)
+     flags |= SDL_INIT_HAPTIC;
+ #endif
+     if (SDL_Init(flags) < 0)
+     {
+-        brls::fatal("Couldn't initialize joystick: " + std::string(SDL_GetError()));
++        Logger::warning("sdl: joystick init failed (continuing without gamepad): {}", SDL_GetError());
+     }
+ 
+     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
++#ifdef __WEBOS__
++    // Ensure LG Wayland renders the native Magic Remote pointer cursor
++    SDL_ShowCursor(SDL_ENABLE);
++#endif
+ 
+     SDL_GameControllerUpdate();
+ 
+@@ -490,6 +509,9 @@ void SDLInputManager::updateUnifiedControllerState(ControllerState* state)
+         state->buttons[BUTTON_B] |= getKeyboardKeys(SDL_SCANCODE_RETURN);
+         state->buttons[BUTTON_A] |= getKeyboardKeys(SDL_SCANCODE_ESCAPE);
+         state->buttons[BUTTON_A] |= getKeyboardKeys(SDL_SCANCODE_AC_BACK);
++#ifdef __WEBOS__
++        state->buttons[BUTTON_A] |= getKeyboardKeys(SDL_SCANCODE_WEBOS_BACK);
++#endif
+     }
+     else
+     {
+@@ -497,8 +519,25 @@ void SDLInputManager::updateUnifiedControllerState(ControllerState* state)
+         state->buttons[BUTTON_A] |= getKeyboardKeys(SDL_SCANCODE_RETURN);
+         state->buttons[BUTTON_B] |= getKeyboardKeys(SDL_SCANCODE_ESCAPE);
+         state->buttons[BUTTON_B] |= getKeyboardKeys(SDL_SCANCODE_AC_BACK);
++#ifdef __WEBOS__
++        state->buttons[BUTTON_B] |= getKeyboardKeys(SDL_SCANCODE_WEBOS_BACK);
++#endif
+     }
+ 
++#ifdef __WEBOS__
++    // webOS Magic Remote extra & hardware media keys
++    state->buttons[BUTTON_LB]    |= getKeyboardKeys(SDL_SCANCODE_WEBOS_CH_UP);
++    state->buttons[BUTTON_RB]    |= getKeyboardKeys(SDL_SCANCODE_WEBOS_CH_DOWN);
++    state->buttons[BUTTON_X]     |= getKeyboardKeys(SDL_SCANCODE_WEBOS_RED);
++    state->buttons[BUTTON_Y]     |= getKeyboardKeys(SDL_SCANCODE_WEBOS_GREEN);
++    state->buttons[BUTTON_START] |= getKeyboardKeys(SDL_SCANCODE_WEBOS_YELLOW);
++    state->buttons[BUTTON_BACK]  |= getKeyboardKeys(SDL_SCANCODE_WEBOS_BLUE);
++    state->buttons[BUTTON_START] |= getKeyboardKeys(SDL_SCANCODE_AUDIOPLAY);
++    state->buttons[BUTTON_B]     |= getKeyboardKeys(SDL_SCANCODE_AUDIOSTOP);
++    state->buttons[BUTTON_LT]    |= getKeyboardKeys(SDL_SCANCODE_AUDIOREWIND);
++    state->buttons[BUTTON_RT]    |= getKeyboardKeys(SDL_SCANCODE_AUDIOFASTFORWARD);
++#endif
++
+     // Android tv remote control
+     state->buttons[BUTTON_X] |= getKeyboardKeys(SDL_SCANCODE_MENU);
+ 
+@@ -571,8 +610,15 @@ void SDLInputManager::updateTouchStates(std::vector<RawTouchState>* states)
+ 
+ void SDLInputManager::updateMouseStates(RawMouseState* state)
+ {
+-    int x, y;
++    int x = 0, y = 0;
+     SDL_GetMouseState(&x, &y);
++#ifdef __WEBOS__
++    if (webosHasMousePos)
++    {
++        x = webosMouseX;
++        y = webosMouseY;
++    }
++#endif
+ 
+     state->leftButton   = getMouseButtonState(SDL_BUTTON_LEFT);
+     state->middleButton = getMouseButtonState(SDL_BUTTON_MIDDLE);
+@@ -616,6 +662,26 @@ void SDLInputManager::sendRumble(unsigned short controller, unsigned short lowFr
+ 
+ void SDLInputManager::updateMouseMotion(SDL_MouseMotionEvent event)
+ {
++#ifdef __WEBOS__
++    int dx = event.xrel;
++    int dy = event.yrel;
++    if (webosHasMousePos && dx == 0 && dy == 0)
++    {
++        dx = event.x - webosMouseX;
++        dy = event.y - webosMouseY;
++    }
++    webosMouseX      = event.x;
++    webosMouseY      = event.y;
++    webosHasMousePos = true;
++    pointerOffsetBuffer.x += float(dx);
++    pointerOffsetBuffer.y += float(dy);
++    if (dx == 0 && dy == 0)
++    {
++        // Still signal hover refresh if event fired with absolute coords
++        pointerOffsetBuffer.x += 0.01f;
++    }
++    return;
++#endif
+     if (pointerLocked && SDL_ShowCursor(SDL_QUERY) == SDL_DISABLE)
+     {
+         getMouseCusorOffsetChanged()->fire(Point(float(event.xrel), float(event.yrel)));
+@@ -628,7 +694,18 @@ void SDLInputManager::updateMouseMotion(SDL_MouseMotionEvent event)
+ 
+ void SDLInputManager::updateMouseWheel(SDL_MouseWheelEvent event)
+ {
+-#if defined(_WIN32) || defined(__linux__)
++#ifdef __WEBOS__
++    // webOS Magic Remote wheel is a vertical 1D wheel (SDL 2.0.14 uses integer x/y):
++    // Keep vertical wheel strictly vertical so page & horizontal carousels NEVER scroll together!
++    if (event.y != 0)
++    {
++        this->scrollOffset.y += float(event.y) * 34.0f;
++    }
++    else if (event.x != 0)
++    {
++        this->scrollOffset.x += float(event.x) * 34.0f;
++    }
++#elif defined(_WIN32) || defined(__linux__)
+     this->scrollOffset.x += event.preciseX * 30;
+     this->scrollOffset.y += event.preciseY * 30;
+ #else
+diff --git a/library/lib/platforms/sdl/sdl_platform.cpp b/library/lib/platforms/sdl/sdl_platform.cpp
+index 6f52015..1be7266 100644
+--- a/library/lib/platforms/sdl/sdl_platform.cpp
++++ b/library/lib/platforms/sdl/sdl_platform.cpp
+@@ -44,6 +44,9 @@ SDLPlatform::SDLPlatform()
+     VideoContext::FULLSCREEN = true;
+     SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+     SDL_SetHint(SDL_HINT_ACCELEROMETER_AS_JOYSTICK, "0");
++#elif defined(__WEBOS__)
++    VideoContext::FULLSCREEN = false;
++    SDL_SetHint("SDL_WEBOS_ACCESS_POLICY_KEYS_BACK", "true");
+ #elif defined(IOS) || defined(TVOS)
+     // Enable Fullscreen on iOS
+     VideoContext::FULLSCREEN = true;
+@@ -226,7 +229,7 @@ bool SDLPlatform::processEvent(SDL_Event* event)
+         if (manager)
+             manager->updateControllerSensorsUpdate(event->csensor);
+     }
+-#if defined(IOS) || defined(ANDROID)
++#if defined(IOS) || defined(ANDROID) || defined(__WEBOS__)
+     else if (event->type == SDL_APP_WILLENTERBACKGROUND)
+     {
+         brls::Application::getWindowFocusChangedEvent()->fire(false);
+diff --git a/library/lib/platforms/sdl/sdl_video.cpp b/library/lib/platforms/sdl/sdl_video.cpp
+index 61193b3..c61149b 100644
+--- a/library/lib/platforms/sdl/sdl_video.cpp
++++ b/library/lib/platforms/sdl/sdl_video.cpp
+@@ -167,14 +167,29 @@ SDLVideoContext::SDLVideoContext(std::string windowTitle, uint32_t windowWidth,
+     PVRSRVCreateVirtualAppHint(&hint);
+ #endif
+ 
++#ifdef __WEBOS__
++    // webOS TV hints MUST be set before SDL_Init(SDL_INIT_VIDEO) / SDL_CreateWindow
++    SDL_SetHint("SDL_WEBOS_ACCESS_POLICY_KEYS_BACK", "true");
++    // Enable RGBA EGL surface so PlayerActivity can punch a transparent hole for 4K Starfish video!
++    SDL_SetHint(SDL_HINT_VIDEO_EGL_ALLOW_TRANSPARENCY, "1");
++    // Crisp native 1920x1080 Full HD surface for big 4K TV clarity
++    VideoContext::FULLSCREEN = false;
++    windowWidth  = 1920;
++    windowHeight = 1080;
++#endif
++
+     if (SDL_Init(SDL_INIT_VIDEO) < 0)
+     {
+-        Logger::error("sdl: failed to initialize");
++        Logger::error("sdl: failed to initialize: {}", SDL_GetError());
+         return;
+     }
+ 
+     // Create window
++#ifdef __WEBOS__
++    Uint32 windowFlags = SDL_WINDOW_SHOWN;
++#else
+     Uint32 windowFlags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_SHOWN | SDL_WINDOW_ALLOW_HIGHDPI;
++#endif
+ #ifdef BOREALIS_USE_OPENGL
+ #ifdef __SWITCH__
+     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 4);
+@@ -198,7 +213,15 @@ SDLVideoContext::SDLVideoContext(std::string windowTitle, uint32_t windowWidth,
+     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
+     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+     SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
++#ifdef __WEBOS__
++    SDL_GL_SetAttribute(SDL_GL_RED_SIZE, 8);
++    SDL_GL_SetAttribute(SDL_GL_GREEN_SIZE, 8);
++    SDL_GL_SetAttribute(SDL_GL_BLUE_SIZE, 8);
++    SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, 8);
++    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
++#else
+     SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, 0);
++#endif
+     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 0);
+     SDL_GL_SetAttribute(SDL_GL_RETAINED_BACKING, 0);
+     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+@@ -270,11 +293,15 @@ SDLVideoContext::SDLVideoContext(std::string windowTitle, uint32_t windowWidth,
+ 
+     if (!this->window)
+     {
+-        fatal("sdl: failed to create window");
++        fatal(std::string("sdl: failed to create window: ") + SDL_GetError());
+     }
+ #ifdef BOREALIS_USE_OPENGL
+     // Configure window
+     SDL_GLContext context = SDL_GL_CreateContext(window);
++    if (!context)
++    {
++        fatal(std::string("sdl: failed to create GL context: ") + SDL_GetError());
++    }
+     SDL_GL_MakeCurrent(window, context);
+ #endif
+     SDL_AddEventWatch(sdlWindowEventWatcher, window);
+@@ -294,6 +321,9 @@ SDLVideoContext::SDLVideoContext(std::string windowTitle, uint32_t windowWidth,
+ #elif PS4
+     // Same as GLES2, but with pre-compiled shaders, so the flags must be "NVG_STENCIL_STROKES | NVG_ANTIALIAS" now
+     this->nvgContext = nvgCreateGLES2(NVG_STENCIL_STROKES | NVG_ANTIALIAS);
++#elif defined(__WEBOS__)
++    // Crisp antialiased vectors & borders at 1920x1080 (no NVG_STENCIL_STROKES overhead -> smooth 30+ fps)
++    this->nvgContext = nvgCreateGLES2(NVG_ANTIALIAS);
+ #elif USE_GLES2
+     this->nvgContext = nvgCreateGLES2(NVG_STENCIL_STROKES | NVG_ANTIALIAS);
+ #elif USE_GLES3
+@@ -381,7 +411,7 @@ void SDLVideoContext::clear(NVGcolor color)
+         color.b,
+         color.a);
+ 
+-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
++    glClear(GL_COLOR_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+ #elif defined(BOREALIS_USE_D3D11)
+     D3D11_CONTEXT->clear(nvgRGBAf(
+         color.r,
+diff --git a/library/lib/views/edit_text_dialog.cpp b/library/lib/views/edit_text_dialog.cpp
+index 62a3094..5665858 100644
+--- a/library/lib/views/edit_text_dialog.cpp
++++ b/library/lib/views/edit_text_dialog.cpp
+@@ -8,6 +8,10 @@
+ #define EDIT_TEXT_DIALOG_BACKGROUND_TRANSLUCENT false
+ #include <SDL2/SDL.h>
+ #include "borealis/platforms/sdl/sdl_video.hpp"
++#elif defined(__WEBOS__)
++#define EDIT_TEXT_DIALOG_POP_ANIMATION TransitionAnimation::FADE
++#define EDIT_TEXT_DIALOG_BACKGROUND_TRANSLUCENT true
++#include <SDL2/SDL.h>
+ #else
+ #define EDIT_TEXT_DIALOG_POP_ANIMATION TransitionAnimation::FADE
+ #define EDIT_TEXT_DIALOG_BACKGROUND_TRANSLUCENT true
+@@ -152,9 +156,15 @@ namespace brls
+         }));
+         // Force to set to gamepad mode to avoid missing the `Enter` keyboard event
+         Application::setInputType(InputType::GAMEPAD);
++#elif defined(__WEBOS__)
++        // Re-open LG webOS native virtual keyboard / voice input if user taps the input box with Magic Remote
++        this->addGestureRecognizer(new brls::TapGestureRecognizer([](brls::TapGestureStatus status, brls::Sound*) {
++            if (status.state == brls::GestureState::END) {
++                SDL_StopTextInput();
++                SDL_StartTextInput();
++            }
++        }));
+ #endif
+-
+-        this->init = true;
+     }
+ 
+     EditTextDialog::~EditTextDialog() = default;
+diff --git a/library/lib/views/h_scrolling_frame.cpp b/library/lib/views/h_scrolling_frame.cpp
+index a853df0..1a2b136 100644
+--- a/library/lib/views/h_scrolling_frame.cpp
++++ b/library/lib/views/h_scrolling_frame.cpp
+@@ -484,8 +484,9 @@ void HScrollingFrame::onChildFocusGained(View* directChild, View* focusedView)
+ 
+     this->childFocused = true;
+ 
+-    // Start scrolling
+-    if (Application::getInputType() == InputType::GAMEPAD && behavior == ScrollingBehavior::CENTERED)
++    // Start scrolling (skip on Magic Remote hover so cards don't jump away from under the cursor!)
++    if (Application::getInputType() == InputType::GAMEPAD && behavior == ScrollingBehavior::CENTERED &&
++        !Application::isPointerHoverFocusing())
+         this->updateScrolling(true);
+ }
+ 
+diff --git a/library/lib/views/scrolling_frame.cpp b/library/lib/views/scrolling_frame.cpp
+index 0f3db07..cf757e5 100644
+--- a/library/lib/views/scrolling_frame.cpp
++++ b/library/lib/views/scrolling_frame.cpp
+@@ -484,8 +484,9 @@ void ScrollingFrame::onChildFocusGained(View* directChild, View* focusedView)
+ 
+     this->childFocused = true;
+ 
+-    // Start scrolling
+-    if (Application::getInputType() == InputType::GAMEPAD && behavior == ScrollingBehavior::CENTERED)
++    // Start scrolling (skip on Magic Remote hover so rows don't jump away from under the cursor!)
++    if (Application::getInputType() == InputType::GAMEPAD && behavior == ScrollingBehavior::CENTERED &&
++        !Application::isPointerHoverFocusing())
+         this->updateScrolling(true);
+ }
+ 

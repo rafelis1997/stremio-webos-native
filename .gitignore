@@ -1,0 +1,12 @@
+build-arm/
+build-sdl/
+deps-arm/
+dist/
+third_party/
+scripts/deploy.sh
+scripts/probe_player.sh
+stremio_session.json
+settings.json
+*.ipk
+*.log
+.DS_Store
